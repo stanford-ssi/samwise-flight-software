@@ -5,13 +5,17 @@ Uses starlette's TestClient (ships with FastAPI) for sync HTTP and WebSocket tes
 The radio hardware is fully mocked via MagicMock — no physical hardware required.
 """
 
+from queue import Queue
+from threading import Event
 from unittest.mock import MagicMock
 
 import pytest
 from starlette.testclient import TestClient
 
+from ground_station import server
 from ground_station.models import ADCSData, ADCSQuaternion, BeaconData, BeaconStats
 from ground_station.radio_commands import LoraRadio
+from ground_station.receptions import ReceptionStore
 from ground_station.server import create_app
 
 # ---------------------------------------------------------------------------
@@ -63,9 +67,9 @@ def mock_radio():
 
 
 @pytest.fixture()
-def client(mock_radio):
+def client(mock_radio, tmp_path):
     """TestClient wrapping a create_app(mock_radio) instance."""
-    app = create_app(radio_override=mock_radio)
+    app = create_app(radio_override=mock_radio, db_path=tmp_path / "receptions.sqlite3")
     # TestClient manages lifespan automatically
     with TestClient(app, raise_server_exceptions=True) as c:
         yield c
@@ -133,11 +137,11 @@ def test_no_op_returns_queued(client):
 
 @pytest.mark.integration
 @pytest.mark.server
-def test_no_op_calls_radio_method(mock_radio):
+def test_no_op_calls_radio_method(mock_radio, tmp_path):
     """After POSTing no-op, the poll loop should call radio.send_no_op()."""
     import time
 
-    app = create_app(radio_override=mock_radio)
+    app = create_app(radio_override=mock_radio, db_path=tmp_path / "receptions.sqlite3")
 
     with TestClient(app) as client:
         r = client.post("/command/no-op")
@@ -226,13 +230,13 @@ def test_websocket_connects(client):
 
 @pytest.mark.integration
 @pytest.mark.server
-def test_websocket_receives_history_on_connect(mock_radio):
+def test_websocket_receives_history_on_connect(mock_radio, tmp_path):
     """On WS connect the server replays existing telemetry history."""
     beacon = _make_beacon("history_state")
     # Make try_get_packet return a beacon once, then None forever
     mock_radio.try_get_packet.side_effect = [beacon] + [None] * 10000
 
-    app = create_app(radio_override=mock_radio)
+    app = create_app(radio_override=mock_radio, db_path=tmp_path / "receptions.sqlite3")
     import time
 
     with TestClient(app) as client:
@@ -339,3 +343,90 @@ def test_try_get_packet_returns_beacon_data_on_success():
     assert result.state_name == "nominal"
     assert result.stats is not None
     assert result.stats.reboot_counter == 5
+
+
+@pytest.mark.integration
+@pytest.mark.server
+def test_storage_delay_does_not_block_radio_commands(mock_radio, tmp_path, monkeypatch):
+    storing = Event()
+    release_storage = Event()
+    sent_command = Event()
+    store_add = ReceptionStore.add
+
+    def delayed_add(store, reception, *, beacon=None):
+        storing.set()
+        if not release_storage.wait(timeout=5):
+            raise RuntimeError("test did not release storage")
+        return store_add(store, reception, beacon=beacon)
+
+    monkeypatch.setattr(ReceptionStore, "add", delayed_add)
+    mock_radio.try_get_packet.side_effect = [_make_beacon()] + [None] * 10000
+    mock_radio.send_no_op.side_effect = sent_command.set
+    db_path = tmp_path / "receptions.sqlite3"
+
+    with TestClient(create_app(radio_override=mock_radio, db_path=db_path)) as client:
+        try:
+            assert storing.wait(timeout=5)
+            assert client.post("/command/no-op").status_code == 200
+            assert sent_command.wait(timeout=2)
+        finally:
+            release_storage.set()
+
+    assert ReceptionStore(db_path).summary()[0] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.server
+def test_poll_loop_does_not_transmit_if_shutdown_occurs_during_receive(mock_radio):
+    running = Event()
+    running.set()
+    mock_radio.try_get_packet.side_effect = lambda timeout: running.clear()
+    tx_queue = Queue()
+    tx_queue.put_nowait(mock_radio.send_no_op)
+
+    server._poll_loop(mock_radio, tx_queue, MagicMock(), running, {})
+
+    mock_radio.send_no_op.assert_not_called()
+
+
+@pytest.mark.integration
+@pytest.mark.server
+def test_radio_restart_does_not_reuse_unexecuted_commands(mock_radio, tmp_path, monkeypatch):
+    started = Event()
+    poll_queues = []
+
+    def leave_commands_pending(radio, tx_queue, queue_reception, running, state):
+        poll_queues.append(tx_queue)
+        started.set()
+
+    monkeypatch.setattr(server, "_poll_loop", leave_commands_pending)
+    app = create_app(radio_override=mock_radio, db_path=tmp_path / "receptions.sqlite3")
+
+    with TestClient(app) as client:
+        assert started.wait(timeout=2)
+        assert client.post("/command/no-op").status_code == 200
+        assert poll_queues[0].qsize() == 1
+
+    started.clear()
+    with TestClient(app):
+        assert started.wait(timeout=2)
+        assert poll_queues[1].empty()
+
+    mock_radio.send_no_op.assert_not_called()
+
+
+@pytest.mark.integration
+@pytest.mark.server
+def test_websocket_ignores_binary_client_frames(monkeypatch, tmp_path):
+    monkeypatch.setenv("SAMWISE_MERRY_TOKEN", "test-websocket")
+    app = create_app(receive_only=True, db_path=tmp_path / "receptions.sqlite3")
+
+    with TestClient(app) as client, client.websocket_connect("/ws") as websocket:
+        websocket.send_bytes(b"binary client frame")
+        response = client.post(
+            "/ingest/pi/merry",
+            headers={"Authorization": "Bearer test-websocket"},
+            json={"id": "ws-packet", "received_at": 1700000000, "raw": "AQID"},
+        )
+        assert response.status_code == 201
+        assert websocket.receive_json()["receipt_id"] == response.json()["receipt_id"]

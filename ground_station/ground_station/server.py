@@ -1,219 +1,195 @@
 """
 FastAPI ground station server.
 
-Wraps a single background polling loop (RX + TX) around the existing LoraRadio interface.
-Received beacon packets are broadcast to all connected WebSocket clients in real-time.
-Commands are submitted via HTTP and queued for the polling thread to send.
-
-Run with:
-    python server.py
-    # or: uvicorn server:app --host 127.0.0.1 --port 8000
-
-Dashboard available at http://localhost:8000
+Stores packet receptions before publishing them to dashboard WebSocket clients.
+The optional local radio thread handles existing RX and queued commands.
 """
 
 import asyncio
-import collections
 import os
 import queue
 import threading
 import time
-from contextlib import asynccontextmanager
-from typing import Optional
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated
+from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from anyio import create_task_group
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from ground_station import radio_initialization as hardware
+from ground_station.intake import create_intake_router
 from ground_station.logger import get_logger
-from ground_station.radio_commands import LoraRadio, get_radio
+from ground_station.receptions import Reception, ReceptionStore
 from ground_station.state import state_manager
+
+if TYPE_CHECKING:
+    from ground_station.radio_commands import LoraRadio
 
 logger = get_logger("GS.Server")
 
-# ---------------------------------------------------------------------------
-# Beacon serialization
-# ---------------------------------------------------------------------------
-
-_STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
-
-
-def _serialize_beacon(beacon_data, rssi=None, snr=None) -> dict:
-    """Convert a BeaconData object to a JSON-serializable dict."""
-    result = {
-        "timestamp": time.time(),
-        "state_name": beacon_data.state_name,
-        "callsign": beacon_data.callsign,
-        "raw_hex": beacon_data.raw_hex,
-        "rssi": rssi,
-        "snr": snr,
-        "stats": None,
-        "adcs": None,
-    }
-
-    if beacon_data.stats is not None:
-        s = beacon_data.stats
-        result["stats"] = {
-            "reboot_counter": s.reboot_counter,
-            "time_in_state_ms": s.time_in_state_ms,
-            "rx_bytes": s.rx_bytes,
-            "rx_packets": s.rx_packets,
-            "rx_backpressure_drops": s.rx_backpressure_drops,
-            "rx_bad_packet_drops": s.rx_bad_packet_drops,
-            "tx_bytes": s.tx_bytes,
-            "tx_packets": s.tx_packets,
-            "battery_voltage": s.battery_voltage,
-            "battery_current": s.battery_current,
-            "solar_voltage": s.solar_voltage,
-            "solar_current": s.solar_current,
-            "panel_A_voltage": s.panel_A_voltage,
-            "panel_A_current": s.panel_A_current,
-            "panel_B_voltage": s.panel_B_voltage,
-            "panel_B_current": s.panel_B_current,
-            "device_status": s.device_status,
-            "device_status_flags": s.device_status_flags,
-        }
-
-    if beacon_data.adcs is not None:
-        a = beacon_data.adcs
-        result["adcs"] = {
-            "angular_velocity": a.angular_velocity,
-            "state": a.state,
-            "boot_count": a.boot_count,
-            "quaternion": {
-                "q0": a.quaternion.q0,
-                "q1": a.quaternion.q1,
-                "q2": a.quaternion.q2,
-                "q3": a.quaternion.q3,
-            },
-        }
-
-    return result
+_STATIC_DIR = Path(__file__).with_name("static")
+DEFAULT_RECEPTION_DB = "logs/receptions.sqlite3"
+HISTORY_LIMIT = 100
+LOCAL_RECEPTION_BUFFER = 1024
 
 
-# ---------------------------------------------------------------------------
-# Polling thread
-# ---------------------------------------------------------------------------
-
-
-def _poll_loop(radio: LoraRadio, tx_queue: queue.Queue, rx_queue: asyncio.Queue, loop, state: dict):
-    """Background thread: poll radio for RX, drain tx_queue for TX.
-
-    Bridges the synchronous hardware interface to the asyncio event loop via
-    loop.call_soon_threadsafe() for safe cross-thread queue access.
-
-    Both RX and TX steps are individually wrapped in try/except so that a
-    single bad packet or failing command never kills the thread.
-    """
-    while state["running"]:
-        # --- RX: check for incoming packets ---
+def _poll_loop(radio: "LoraRadio", tx_queue: queue.Queue, queue_reception, running, state):
+    """Receive beacons and service outgoing commands without waiting for storage."""
+    while running.is_set():
         try:
             beacon = radio.try_get_packet(timeout=0.01)
             if beacon is not None:
+                received_at = time.time()
                 state["packet_count"] += 1
-                state["last_seen"] = time.time()
-                beacon_dict = _serialize_beacon(beacon)
-                state["history"].append(beacon_dict)
-                loop.call_soon_threadsafe(rx_queue.put_nowait, beacon_dict)
-        except Exception as rx_err:
-            logger.error("Poll RX error: %s", rx_err)
+                state["last_seen"] = received_at
+                hardware_radio = getattr(radio, "radio", None)
+                queue_reception(
+                    Reception(
+                        source="local",
+                        event_id=uuid4().hex,
+                        raw=bytes.fromhex(beacon.raw_hex) if beacon.raw_hex is not None else None,
+                        received_at=received_at,
+                        rssi=getattr(hardware_radio, "last_rssi", None),
+                        snr=getattr(hardware_radio, "last_snr", None),
+                        framing="length-prefixed",
+                    ),
+                    beacon,
+                )
+        except Exception as error:
+            logger.error("Poll RX error: %s", error)
 
-        # --- TX: execute any queued commands ---
         try:
             cmd_fn = tx_queue.get_nowait()
-            try:
-                cmd_fn()
-            except Exception as cmd_err:
-                logger.error("Command execution failed: %s", cmd_err)
         except queue.Empty:
             pass
-
+        else:
+            if not running.is_set():
+                break
+            try:
+                cmd_fn()
+            except Exception as error:
+                logger.error("Command execution failed: %s", error)
         time.sleep(0.01)
 
 
-# ---------------------------------------------------------------------------
-# WebSocket broadcast loop (async, runs inside uvicorn event loop)
-# ---------------------------------------------------------------------------
+def create_app(
+    radio_override: "LoraRadio | None" = None,
+    *,
+    db_path: str | Path | None = None,
+    receive_only: bool = False,
+) -> FastAPI:
+    """Create a radio server or a collector that runs without radio hardware."""
+    if receive_only and radio_override is not None:
+        raise ValueError("receive_only cannot be used with a radio override")
 
+    store = ReceptionStore(
+        db_path or os.environ.get("SAMWISE_RECEPTION_DB") or DEFAULT_RECEPTION_DB
+    )
+    state = {"packet_count": 0, "last_seen": None}
+    tx_queue: queue.Queue | None = None
+    subscribers: set[asyncio.Queue] = set()
+    radio = radio_override
 
-async def _broadcast_loop(rx_queue: asyncio.Queue, connections: set):
-    """Drain rx_queue and fan out each beacon dict to all active WebSocket clients."""
-    while True:
-        data = await rx_queue.get()
-        dead = set()
-        for ws in list(connections):
+    def publish(record):
+        # Called on the server event loop. A stalled client can reconnect and
+        # read committed history without delaying storage or other clients.
+        for pending in tuple(subscribers):
             try:
-                await ws.send_json(data)
-            except Exception:
-                dead.add(ws)
-        connections -= dead
+                pending.put_nowait(record)
+            except asyncio.QueueFull:
+                subscribers.discard(pending)
+                pending.get_nowait()
+                pending.put_nowait(None)
 
-
-# ---------------------------------------------------------------------------
-# App factory (allows test injection of a mock radio)
-# ---------------------------------------------------------------------------
-
-
-def create_app(radio_override: Optional[LoraRadio] = None) -> FastAPI:
-    """Create and return the FastAPI application.
-
-    Args:
-        radio_override: If provided, use this LoraRadio instance instead of
-                        calling get_radio() (used by tests to inject a mock).
-    """
-    # Shared mutable state (all access from poll thread; reads from HTTP handlers are safe
-    # because individual int/float/list assignments in CPython are effectively atomic)
-    state = {
-        "running": False,
-        "packet_count": 0,
-        "last_seen": None,
-        "history": collections.deque(maxlen=100),
-    }
-
-    tx_queue: queue.Queue = queue.Queue()
-    connections: set = set()
-
-    # asyncio.Queue is created inside the lifespan (needs a running event loop on Python < 3.10)
-    rx_queue_holder: list = []
+    async def submit(reception: Reception, *, beacon=None):
+        record, created = await run_in_threadpool(store.add, reception, beacon=beacon)
+        if created:
+            publish(record)
+        return record, created
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        # Initialise radio
-        if radio_override is not None:
-            radio = radio_override
-        else:
+        nonlocal radio, tx_queue
+        await run_in_threadpool(store.initialize)
+        if receive_only:
+            yield
+            return
+
+        if radio_override is None:
+            from ground_station import radio_initialization as hardware
+            from ground_station.radio_commands import get_radio
+
             hardware.initialize()
             radio = get_radio()
 
-        # asyncio.Queue must be created inside the running event loop
-        rx_queue: asyncio.Queue = asyncio.Queue()
-        rx_queue_holder.append(rx_queue)
+        loop = asyncio.get_running_loop()
+        running = threading.Event()
+        running.set()
+        tx_queue = queue.Queue()
 
-        loop = asyncio.get_event_loop()
+        local_receptions: asyncio.Queue = asyncio.Queue(maxsize=LOCAL_RECEPTION_BUFFER)
 
-        # Start background asyncio broadcast task
-        broadcast_task = asyncio.create_task(_broadcast_loop(rx_queue, connections))
+        def offer_local(reception, beacon):
+            try:
+                local_receptions.put_nowait((reception, beacon))
+            except asyncio.QueueFull:
+                logger.error("Local reception buffer is full; skipping SQLite storage for beacon")
 
-        # Start background polling thread
-        state["running"] = True
+        def queue_reception(reception, beacon):
+            loop.call_soon_threadsafe(offer_local, reception, beacon)
+
+        async def persist_local():
+            while True:
+                reception, beacon = await local_receptions.get()
+                try:
+                    await submit(reception, beacon=beacon)
+                except Exception as error:
+                    logger.error("Unable to store local beacon: %s", error)
+                finally:
+                    local_receptions.task_done()
+
+        storage_task = asyncio.create_task(persist_local())
         poll_thread = threading.Thread(
             target=_poll_loop,
-            args=(radio, tx_queue, rx_queue, loop, state),
+            args=(radio, tx_queue, queue_reception, running, state),
             daemon=True,
             name="radio-poll",
         )
         poll_thread.start()
-
-        yield  # server is running
-
-        # Shutdown
-        state["running"] = False
-        poll_thread.join(timeout=2.0)
-        broadcast_task.cancel()
-        state_manager.shutdown()
+        try:
+            yield
+        finally:
+            running.clear()
+            tx_queue = None
+            await run_in_threadpool(poll_thread.join, 2.0)
+            try:
+                async with asyncio.timeout(6):
+                    await local_receptions.join()
+            except TimeoutError:
+                logger.error("Timed out saving local beacons during shutdown")
+            finally:
+                storage_task.cancel()
+                await asyncio.gather(storage_task, return_exceptions=True)
+                state_manager.shutdown()
 
     app = FastAPI(title="Samwise Ground Station", lifespan=lifespan)
+    app.include_router(
+        create_intake_router(
+            submit,
+            tinygs_token=os.environ.get("SAMWISE_TINYGS_TOKEN"),
+            tinygs_mission=os.environ.get("SAMWISE_TINYGS_MISSION"),
+            tinygs_framing=os.environ.get("SAMWISE_TINYGS_FRAMING"),
+            pi_tokens={
+                station: token
+                for station in ("merry", "pippin")
+                if (token := os.environ.get(f"SAMWISE_{station.upper()}_TOKEN"))
+            },
+        )
+    )
 
     # -----------------------------------------------------------------------
     # REST endpoints
@@ -222,34 +198,45 @@ def create_app(radio_override: Optional[LoraRadio] = None) -> FastAPI:
     @app.get("/")
     async def dashboard():
         """Serve the HTML dashboard."""
-        index = os.path.join(_STATIC_DIR, "index.html")
-        return FileResponse(index, media_type="text/html")
+        return FileResponse(_STATIC_DIR / "index.html", media_type="text/html")
 
     @app.get("/status")
     async def status():
-        """Return current ground station status."""
+        """Return current radio status and the durable reception summary."""
+        reception_count, last_received_at = await run_in_threadpool(store.summary)
         return {
             "boot_count": state_manager.boot_count,
             "msg_id": state_manager.msg_id,
             "packet_count": state["packet_count"],
             "last_seen": state["last_seen"],
+            "reception_count": reception_count,
+            "last_received_at": last_received_at,
+            "latest_beacon": await run_in_threadpool(store.latest_beacon),
+            "commands_enabled": radio is not None and tx_queue is not None,
         }
 
     @app.get("/telemetry")
-    async def telemetry():
-        """Return the last 100 received beacon packets."""
-        return list(state["history"])
+    async def telemetry(
+        limit: Annotated[int, Query(ge=1, le=HISTORY_LIMIT)] = HISTORY_LIMIT,
+        before: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
+    ):
+        """Return one page of committed receptions in receive-time order."""
+        try:
+            return await run_in_threadpool(store.recent, limit, before=before)
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail="Reception cursor not found") from error
 
     @app.post("/command/no-op")
     async def cmd_no_op():
         """Queue a NO_OP (ping) command — dedicated endpoint for quick diagnostics."""
-        radio = radio_override if radio_override is not None else get_radio()
+        if radio is None or tx_queue is None:
+            raise HTTPException(status_code=503, detail="Command radio unavailable")
         tx_queue.put_nowait(radio.send_no_op)
         return {"status": "queued", "type": "no-op"}
 
     class CommandRequest(BaseModel):
         type: str
-        arg: Optional[str] = None
+        arg: str | None = None
 
     @app.post("/command")
     async def cmd_generic(req: CommandRequest):
@@ -262,7 +249,8 @@ def create_app(radio_override: Optional[LoraRadio] = None) -> FastAPI:
             payload-exec   — the command string to execute
             state-override — the target state name
         """
-        radio = radio_override if radio_override is not None else get_radio()
+        if radio is None or tx_queue is None:
+            raise HTTPException(status_code=503, detail="Command radio unavailable")
         cmd_type = req.type.lower().strip()
 
         if cmd_type == "payload-exec":
@@ -297,23 +285,33 @@ def create_app(radio_override: Optional[LoraRadio] = None) -> FastAPI:
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket):
-        """Real-time beacon stream. Each message is a JSON-serialized BeaconData dict."""
+        """Replay stored history then stream new commits to this connection."""
         await ws.accept()
-        connections.add(ws)
-        # Send current telemetry history on connect so the client can populate its log immediately
-        for beacon_dict in list(state["history"]):
-            try:
-                await ws.send_json(beacon_dict)
-            except Exception:
-                break
+        pending: asyncio.Queue = asyncio.Queue(maxsize=HISTORY_LIMIT)
+        subscribers.add(pending)
+
+        async def forward(stop):
+            with suppress(WebSocketDisconnect):
+                history = await run_in_threadpool(store.recent, HISTORY_LIMIT)
+                replayed = {record["receipt_id"] for record in history}
+                for record in history:
+                    await ws.send_json(record)
+                while (record := await pending.get()) is not None:
+                    # A commit during the snapshot may be in both history and the queue.
+                    if record["receipt_id"] not in replayed:
+                        await ws.send_json(record)
+                await ws.close(code=1013)
+            stop()
+
         try:
-            while True:
-                # Keep the connection alive; broadcast_loop handles outbound messages
-                await ws.receive_text()
-        except WebSocketDisconnect:
-            pass
+            async with create_task_group() as tasks:
+                tasks.start_soon(forward, tasks.cancel_scope.cancel)
+                # This socket only sends telemetry. Ignore input until the client leaves.
+                while (await ws.receive())["type"] != "websocket.disconnect":
+                    pass
+                tasks.cancel_scope.cancel()
         finally:
-            connections.discard(ws)
+            subscribers.discard(pending)
 
     return app
 
@@ -325,10 +323,11 @@ def create_app(radio_override: Optional[LoraRadio] = None) -> FastAPI:
 app = create_app()
 
 
-def run(host: str = "127.0.0.1", port: int = 8000):
+def run(host: str = "127.0.0.1", port: int = 8000, *, receive_only: bool = False):
     import uvicorn
 
-    uvicorn.run(app, host=host, port=port)
+    application = create_app(receive_only=True) if receive_only else app
+    uvicorn.run(application, host=host, port=port)
 
 
 if __name__ == "__main__":
