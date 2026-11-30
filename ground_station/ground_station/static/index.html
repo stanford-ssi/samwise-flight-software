@@ -9,7 +9,7 @@
     body { font-family: 'Courier New', monospace; background: #0d1117; color: #c9d1d9; font-size: 14px; }
     header {
       background: #161b22; border-bottom: 1px solid #30363d;
-      padding: 12px 20px; display: flex; align-items: center; gap: 16px;
+      padding: 12px 20px; display: flex; align-items: center; flex-wrap: wrap; gap: 16px;
     }
     header h1 { font-size: 18px; color: #58a6ff; }
     .pill {
@@ -21,8 +21,8 @@
     .stat { color: #8b949e; font-size: 12px; }
     .stat span { color: #c9d1d9; font-weight: bold; }
 
-    main { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; padding: 16px; }
-    @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+    main { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; padding: 16px; }
+    @media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); } }
 
     .card {
       background: #161b22; border: 1px solid #30363d; border-radius: 6px;
@@ -32,10 +32,10 @@
                 letter-spacing: 0.05em; margin-bottom: 12px; border-bottom: 1px solid #21262d;
                 padding-bottom: 8px; }
 
-    .kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 16px; }
+    .kv-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 16px; }
     .kv { display: flex; flex-direction: column; }
     .kv .label { font-size: 11px; color: #8b949e; margin-bottom: 2px; }
-    .kv .value { color: #e6edf3; font-weight: bold; }
+    .kv .value { color: #e6edf3; font-weight: bold; overflow-wrap: anywhere; }
     .kv .value.good { color: #3fb950; }
     .kv .value.warn { color: #d29922; }
     .kv .value.bad  { color: #f85149; }
@@ -66,18 +66,27 @@
     select:focus, input[type="text"]:focus { outline: none; border-color: #388bfd; }
     #cmd-arg { flex: 1; min-width: 140px; }
     #cmd-status { font-size: 12px; color: #8b949e; margin-top: 6px; min-height: 16px; }
+    #command-controls { border: 0; min-width: 0; }
+    #command-controls:disabled button { opacity: 0.55; cursor: default; }
 
     /* Packet log */
     .log-wrap { overflow-x: auto; }
+    .log-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+    .log-controls button:disabled { opacity: 0.55; cursor: default; }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th { text-align: left; color: #8b949e; padding: 4px 8px; border-bottom: 1px solid #21262d;
          font-weight: normal; white-space: nowrap; }
     td { padding: 4px 8px; border-bottom: 1px solid #161b22; white-space: nowrap; }
     tr:hover td { background: #1c2128; }
     .no-data { color: #8b949e; text-align: center; padding: 20px; font-size: 13px; }
+    td.packet-source, .packet-hex { white-space: normal; overflow-wrap: anywhere; }
+    td.packet-source { min-width: 10ch; max-width: 25ch; }
+    .packet-hex { display: block; min-width: 14ch; max-width: 32ch; margin-top: 4px; }
+    summary { cursor: pointer; }
 
     #state-badge {
-      display: inline-block; padding: 2px 10px; border-radius: 12px; font-size: 13px;
+      display: inline-block; max-width: 100%; overflow-wrap: anywhere;
+      padding: 2px 10px; border-radius: 12px; font-size: 13px;
       background: #1f3d1f; border: 1px solid #3fb950; color: #3fb950; margin-bottom: 12px;
     }
   </style>
@@ -100,6 +109,7 @@
     <div id="state-badge">—</div>
     <div class="kv-grid">
       <div class="kv"><span class="label">Callsign</span><span class="value" id="b-callsign">—</span></div>
+      <div class="kv"><span class="label">Source / Station</span><span class="value" id="b-source">—</span></div>
       <div class="kv"><span class="label">RSSI / SNR</span><span class="value" id="b-signal">—</span></div>
       <div class="kv"><span class="label">Reboots</span><span class="value" id="b-reboots">—</span></div>
       <div class="kv"><span class="label">Time in State</span><span class="value" id="b-tis">—</span></div>
@@ -124,20 +134,23 @@
   <!-- Commands -->
   <div class="card">
     <h2>Commands</h2>
-    <div class="cmd-row">
-      <button class="primary" onclick="sendNoOp()">Send NO-OP (Ping)</button>
-    </div>
-    <div class="cmd-row" style="align-items:center;">
-      <select id="cmd-type" onchange="onCmdTypeChange()">
-        <option value="payload-on">Payload ON</option>
-        <option value="payload-off">Payload OFF</option>
-        <option value="payload-exec">Payload Exec</option>
-        <option value="payload-shutdown">Payload Shutdown</option>
-        <option value="state-override">State Override</option>
-      </select>
-      <input type="text" id="cmd-arg" placeholder="argument (if required)" style="display:none;">
-      <button onclick="sendCommand()">Send</button>
-    </div>
+    <fieldset id="command-controls" disabled>
+      <div class="cmd-row">
+        <button class="primary" onclick="sendNoOp()">Send NO-OP (Ping)</button>
+      </div>
+      <div class="cmd-row" style="align-items:center;">
+        <select id="cmd-type" onchange="onCmdTypeChange()">
+          <option value="payload-on">Payload ON</option>
+          <option value="payload-off">Payload OFF</option>
+          <option value="payload-exec">Payload Exec</option>
+          <option value="payload-shutdown">Payload Shutdown</option>
+          <option value="state-override">State Override</option>
+        </select>
+        <input type="text" id="cmd-arg" placeholder="argument (if required)" style="display:none;">
+        <button onclick="sendCommand()">Send</button>
+      </div>
+    </fieldset>
+    <p class="stat" id="receive-only-note" hidden>Receive-only mode</p>
     <div id="cmd-status"></div>
 
     <h2 style="margin-top:20px;">Status</h2>
@@ -153,11 +166,18 @@
   <!-- Packet Log -->
   <div class="card" style="grid-column: 1 / -1;">
     <h2>Packet Log</h2>
+    <div class="log-controls">
+      <button id="log-older" onclick="showOlderLog()" disabled>Older packets</button>
+      <button id="log-latest" onclick="showLatestLog()" disabled>Back to latest</button>
+      <span id="log-status" class="stat" role="status"></span>
+    </div>
     <div class="log-wrap">
       <table id="log-table">
         <thead>
           <tr>
             <th>Time</th>
+            <th>Source / Station</th>
+            <th>Packet</th>
             <th>State</th>
             <th>Callsign</th>
             <th>RSSI</th>
@@ -166,10 +186,11 @@
             <th>Reboots</th>
             <th>AngVel</th>
             <th>Flags</th>
+            <th>Raw</th>
           </tr>
         </thead>
         <tbody id="log-body">
-          <tr><td colspan="9" class="no-data">Waiting for packets…</td></tr>
+          <tr><td colspan="12" class="no-data">Waiting for packets…</td></tr>
         </tbody>
       </table>
     </div>
@@ -181,11 +202,15 @@
   // WebSocket connection with auto-reconnect
   // -------------------------------------------------------------------------
   let ws = null;
-  let pktCount = 0;
   let reconnectDelay = 1000;
+  let statusRefreshTimer = null;
+  let statusRequest = 0;
+  let lastReceptionCount = null;
+  let latestBeacon = null;
 
   function connect() {
-    const url = `ws://${location.host}/ws`;
+    const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${protocol}//${location.host}/ws`;
     ws = new WebSocket(url);
 
     ws.onopen = () => {
@@ -195,18 +220,24 @@
     };
 
     ws.onmessage = (evt) => {
-      const beacon = JSON.parse(evt.data);
-      pktCount++;
-      updateBeacon(beacon);
-      appendLog(beacon);
-      document.getElementById('hdr-pkts').textContent = pktCount;
-      const ts = new Date(beacon.timestamp * 1000);
-      document.getElementById('hdr-last').textContent = ts.toLocaleTimeString();
+      const packet = JSON.parse(evt.data);
+      showLatestBeacon(packet);
+      insertLog(packet);
+      // Coalesce status reads during the history replay and bursts of live packets.
+      if (statusRefreshTimer === null) {
+        statusRefreshTimer = setTimeout(() => {
+          statusRefreshTimer = null;
+          refreshStatus();
+        }, 250);
+      }
     };
 
     ws.onclose = () => {
       setConnected(false);
-      setTimeout(connect, reconnectDelay);
+      setTimeout(() => {
+        refreshDashboard();
+        connect();
+      }, reconnectDelay);
       reconnectDelay = Math.min(reconnectDelay * 2, 15000);
     };
 
@@ -225,91 +256,201 @@
   function fmt(v, unit) { return v !== undefined && v !== null ? v + (unit || '') : '—'; }
   function fmtF(v, d) { return v !== undefined && v !== null ? Number(v).toFixed(d) : '—'; }
 
+  const sourceNames = { tinygs: 'TinyGS', pi: 'Pi', local: 'Local radio', fixture: 'Fixture' };
+
+  function packetSource(packet) {
+    const source = Object.hasOwn(sourceNames, packet.source) ? sourceNames[packet.source] : packet.source;
+    return [source, packet.station].filter(Boolean).join(' / ') || '—';
+  }
+
+  function showLatestBeacon(packet) {
+    if (packet?.decode_status === 'decoded' &&
+        (!latestBeacon || newestFirst(packet, latestBeacon) < 0)) {
+      latestBeacon = packet;
+      updateBeacon(packet);
+    }
+  }
+
   function updateBeacon(b) {
     document.getElementById('state-badge').textContent = b.state_name || '—';
     document.getElementById('b-callsign').textContent = b.callsign || '—';
+    document.getElementById('b-source').textContent = packetSource(b);
 
-    const rssi = b.rssi !== null ? b.rssi + ' dBm' : '—';
-    const snr  = b.snr  !== null ? b.snr  + ' dB'  : '';
-    document.getElementById('b-signal').textContent = snr ? `${rssi} / ${snr}` : rssi;
+    const rssi = fmt(b.rssi, ' dBm');
+    document.getElementById('b-signal').textContent = b.snr == null ? rssi : `${rssi} / ${fmt(b.snr, ' dB')}`;
 
-    const s = b.stats;
-    if (s) {
-      document.getElementById('b-reboots').textContent = fmt(s.reboot_counter);
-      document.getElementById('b-tis').textContent =
-        s.time_in_state_ms !== undefined ? (s.time_in_state_ms / 1000).toFixed(1) + ' s' : '—';
-      document.getElementById('b-batt').textContent =
-        `${fmt(s.battery_voltage, ' mV')} / ${fmt(s.battery_current, ' mA')}`;
-      document.getElementById('b-solar').textContent =
-        `${fmt(s.solar_voltage, ' mV')} / ${fmt(s.solar_current, ' mA')}`;
-      document.getElementById('b-panelA').textContent =
-        `${fmt(s.panel_A_voltage, ' mV')} / ${fmt(s.panel_A_current, ' mA')}`;
-      document.getElementById('b-panelB').textContent =
-        `${fmt(s.panel_B_voltage, ' mV')} / ${fmt(s.panel_B_current, ' mA')}`;
-      document.getElementById('b-rx').textContent =
-        `${fmt(s.rx_packets)} / ${fmt(s.rx_bytes, ' B')}`;
-      document.getElementById('b-tx').textContent =
-        `${fmt(s.tx_packets)} / ${fmt(s.tx_bytes, ' B')}`;
+    const s = b.stats || {};
+    document.getElementById('b-reboots').textContent = fmt(s.reboot_counter);
+    document.getElementById('b-tis').textContent =
+      s.time_in_state_ms == null ? '—' : (s.time_in_state_ms / 1000).toFixed(1) + ' s';
+    document.getElementById('b-batt').textContent =
+      `${fmt(s.battery_voltage, ' mV')} / ${fmt(s.battery_current, ' mA')}`;
+    document.getElementById('b-solar').textContent =
+      `${fmt(s.solar_voltage, ' mV')} / ${fmt(s.solar_current, ' mA')}`;
+    document.getElementById('b-panelA').textContent =
+      `${fmt(s.panel_A_voltage, ' mV')} / ${fmt(s.panel_A_current, ' mA')}`;
+    document.getElementById('b-panelB').textContent =
+      `${fmt(s.panel_B_voltage, ' mV')} / ${fmt(s.panel_B_current, ' mA')}`;
+    document.getElementById('b-rx').textContent = `${fmt(s.rx_packets)} / ${fmt(s.rx_bytes, ' B')}`;
+    document.getElementById('b-tx').textContent = `${fmt(s.tx_packets)} / ${fmt(s.tx_bytes, ' B')}`;
 
-      const flagsEl = document.getElementById('b-flags');
-      flagsEl.innerHTML = '';
-      (s.device_status_flags || []).forEach(f => {
-        const span = document.createElement('span');
-        span.className = 'badge';
-        span.textContent = f;
-        flagsEl.appendChild(span);
-      });
+    const flagsEl = document.getElementById('b-flags');
+    flagsEl.replaceChildren();
+    for (const flag of s.device_status_flags || []) {
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.textContent = flag;
+      flagsEl.append(badge);
     }
 
-    const a = b.adcs;
-    if (a) {
-      document.getElementById('a-angvel').textContent = fmtF(a.angular_velocity, 4);
-      document.getElementById('a-state').textContent = fmt(a.state);
-      document.getElementById('a-boot').textContent = fmt(a.boot_count);
-      const q = a.quaternion;
-      if (q) {
-        document.getElementById('a-quat').textContent =
-          `${fmtF(q.q0,3)}, ${fmtF(q.q1,3)}, ${fmtF(q.q2,3)}, ${fmtF(q.q3,3)}`;
-      }
-    }
+    const a = b.adcs || {};
+    document.getElementById('a-angvel').textContent = fmtF(a.angular_velocity, 4);
+    document.getElementById('a-state').textContent = fmt(a.state);
+    document.getElementById('a-boot').textContent = fmt(a.boot_count);
+    const q = a.quaternion;
+    document.getElementById('a-quat').textContent =
+      q ? `${fmtF(q.q0, 3)}, ${fmtF(q.q1, 3)}, ${fmtF(q.q2, 3)}, ${fmtF(q.q3, 3)}` : '—';
   }
 
   // -------------------------------------------------------------------------
   // Packet log table (max 20 rows, newest first)
   // -------------------------------------------------------------------------
   const MAX_LOG_ROWS = 20;
+  const recentPackets = [];
+  const packetLabels = { decoded: 'Beacon', unknown: 'Unknown', invalid: 'Invalid' };
+  let historyPage = null;
+  let historyPending = false;
+  let historyHasOlder = true;
+  let historyRequest = 0;
+  let olderArrivals = 0;
 
-  function appendLog(b) {
+  function newestFirst(a, b) {
+    return b.timestamp - a.timestamp || b.receipt_id - a.receipt_id;
+  }
+
+  function olderHistoryMayHaveChanged() {
+    olderArrivals++;
+    if (historyHasOlder) return;
+    historyHasOlder = true;
+    document.getElementById('log-status').textContent =
+      historyPage === null ? '' : 'Showing older packets';
+    updateLogControls();
+  }
+
+  function insertLog(b) {
+    if (recentPackets.some(packet => packet.receipt_id === b.receipt_id)) return;
+    const oldestDisplayed = (historyPage ?? recentPackets).at(-1);
+    if (oldestDisplayed && newestFirst(b, oldestDisplayed) > 0) {
+      olderHistoryMayHaveChanged();
+    }
+    const firstOlder = recentPackets.findIndex(packet => newestFirst(b, packet) < 0);
+    const index = firstOlder === -1 ? recentPackets.length : firstOlder;
+    if (index === MAX_LOG_ROWS) return;
+
+    recentPackets.splice(index, 0, b);
+    if (recentPackets.length > MAX_LOG_ROWS) recentPackets.pop();
+    if (historyPage !== null) return;
+
     const tbody = document.getElementById('log-body');
+    tbody.querySelector('.no-data')?.parentElement.remove();
+    tbody.insertBefore(makePacketRow(b), tbody.rows[index] || null);
+    if (tbody.rows.length > MAX_LOG_ROWS) tbody.deleteRow(MAX_LOG_ROWS);
+    historyHasOlder = true;
+    updateLogControls();
+  }
 
-    // Remove placeholder
-    const placeholder = tbody.querySelector('.no-data');
-    if (placeholder) placeholder.parentElement.remove();
-
+  function makePacketRow(b) {
     const ts = new Date(b.timestamp * 1000).toLocaleTimeString();
     const s = b.stats || {};
-    const a = b.adcs  || {};
-    const flags = (s.device_status_flags || []).join(', ') || '—';
-
+    const a = b.adcs || {};
     const tr = document.createElement('tr');
-    tr.innerHTML = `
-      <td>${ts}</td>
-      <td>${b.state_name || '—'}</td>
-      <td>${b.callsign || '—'}</td>
-      <td>${b.rssi !== null && b.rssi !== undefined ? b.rssi + ' dBm' : '—'}</td>
-      <td>${s.battery_voltage !== undefined ? s.battery_voltage + ' / ' + s.battery_current : '—'}</td>
-      <td>${s.solar_voltage   !== undefined ? s.solar_voltage   + ' / ' + s.solar_current   : '—'}</td>
-      <td>${s.reboot_counter  !== undefined ? s.reboot_counter  : '—'}</td>
-      <td>${a.angular_velocity !== undefined ? Number(a.angular_velocity).toFixed(4) : '—'}</td>
-      <td>${flags}</td>
-    `;
-
-    tbody.insertBefore(tr, tbody.firstChild);
-
-    // Keep at most MAX_LOG_ROWS rows
-    while (tbody.rows.length > MAX_LOG_ROWS) {
-      tbody.deleteRow(tbody.rows.length - 1);
+    for (const value of [
+      ts,
+      packetSource(b),
+      packetLabels[b.decode_status] || 'Unknown',
+      b.state_name || '—',
+      b.callsign || '—',
+      fmt(b.rssi, ' dBm'),
+      s.battery_voltage == null ? '—' : `${s.battery_voltage} / ${fmt(s.battery_current)}`,
+      s.solar_voltage == null ? '—' : `${s.solar_voltage} / ${fmt(s.solar_current)}`,
+      fmt(s.reboot_counter),
+      fmtF(a.angular_velocity, 4),
+      (s.device_status_flags || []).join(', ') || '—',
+    ]) {
+      tr.insertCell().textContent = value;
     }
+    tr.cells[1].className = 'packet-source';
+    const rawCell = tr.insertCell();
+    if (b.raw_hex) {
+      const details = document.createElement('details');
+      const summary = document.createElement('summary');
+      summary.textContent = 'View hex';
+      const hex = document.createElement('code');
+      hex.className = 'packet-hex';
+      hex.textContent = b.raw_hex;
+      details.append(summary, hex);
+      rawCell.append(details);
+    } else {
+      rawCell.textContent = '—';
+    }
+
+    return tr;
+  }
+
+  function updateLogControls() {
+    const page = historyPage ?? recentPackets;
+    document.getElementById('log-older').disabled =
+      historyPending || !historyHasOlder || !page.length ||
+      (historyPage === null && page.length < MAX_LOG_ROWS);
+    document.getElementById('log-latest').disabled = historyPage === null;
+  }
+
+  function renderLogPage(records) {
+    document.getElementById('log-body').replaceChildren(...records.map(makePacketRow));
+  }
+
+  async function showOlderLog() {
+    const oldest = (historyPage ?? recentPackets).at(-1);
+    if (!oldest || historyPending || !historyHasOlder) return;
+    const request = ++historyRequest;
+    const arrivalsBeforeRequest = olderArrivals;
+    const status = document.getElementById('log-status');
+    historyPending = true;
+    status.textContent = 'Loading older packets…';
+    updateLogControls();
+    try {
+      const response = await fetch(`/telemetry?limit=${MAX_LOG_ROWS}&before=${oldest.receipt_id}`);
+      if (!response.ok) throw new Error('History request failed');
+      const records = await response.json();
+      if (request !== historyRequest) return;
+      if (records.length) {
+        historyPage = records.reverse();
+        renderLogPage(historyPage);
+      }
+      const livePageMoved = historyPage === null
+        && recentPackets.at(-1)?.receipt_id !== oldest.receipt_id;
+      historyHasOlder =
+        records.length === MAX_LOG_ROWS || livePageMoved || olderArrivals !== arrivalsBeforeRequest;
+      status.textContent = historyPage !== null ? 'Showing older packets' : '';
+      if (!historyHasOlder) status.textContent = 'No older packets';
+    } catch (_) {
+      if (request === historyRequest) status.textContent = 'Could not load older packets';
+    } finally {
+      if (request === historyRequest) {
+        historyPending = false;
+        updateLogControls();
+      }
+    }
+  }
+
+  function showLatestLog() {
+    historyRequest++;
+    historyPage = null;
+    historyPending = false;
+    historyHasOlder = true;
+    document.getElementById('log-status').textContent = '';
+    renderLogPage(recentPackets);
+    updateLogControls();
   }
 
   // -------------------------------------------------------------------------
@@ -369,19 +510,49 @@
   // Status refresh
   // -------------------------------------------------------------------------
   async function refreshStatus() {
+    const request = ++statusRequest;
     try {
       const r = await fetch('/status');
       if (!r.ok) return;
       const j = await r.json();
+      if (request !== statusRequest) return;
       document.getElementById('hdr-boot').textContent = j.boot_count;
       document.getElementById('hdr-msg').textContent  = j.msg_id;
+      if (ws?.readyState !== WebSocket.OPEN && lastReceptionCount !== null &&
+          j.reception_count > lastReceptionCount) {
+        olderHistoryMayHaveChanged();
+      }
+      lastReceptionCount = j.reception_count;
+      document.getElementById('hdr-pkts').textContent = fmt(lastReceptionCount);
+      document.getElementById('hdr-last').textContent = j.last_received_at == null
+        ? '—' : new Date(j.last_received_at * 1000).toLocaleTimeString();
       document.getElementById('s-boot').textContent   = j.boot_count;
       document.getElementById('s-msg').textContent    = j.msg_id;
+      const receiveOnly = j.commands_enabled === false;
+      document.getElementById('command-controls').disabled = receiveOnly;
+      document.getElementById('receive-only-note').hidden = !receiveOnly;
+      showLatestBeacon(j.latest_beacon);
     } catch (_) {}
   }
 
-  // Kick things off
+  async function refreshRecent() {
+    try {
+      const response = await fetch(`/telemetry?limit=${MAX_LOG_ROWS}`);
+      if (!response.ok) return;
+      for (const packet of await response.json()) {
+        showLatestBeacon(packet);
+        insertLog(packet);
+      }
+    } catch (_) {}
+  }
+
+  function refreshDashboard() {
+    refreshStatus();
+    refreshRecent();
+  }
+
   onCmdTypeChange();
+  refreshDashboard();
   connect();
 </script>
 

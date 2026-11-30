@@ -231,9 +231,94 @@ The primary mode for satellite control.
 
 ## 📊 Mission Telemetry
 
-Every packet received is automatically archived in **`logs/telemetry_log.csv`**.
+The local radio archives accepted beacons in **`logs/telemetry_log.csv`**.
 *   **Raw Traceability**: The logs include the raw hex payload for forensic recovery.
 *   **Link Quality**: RSSI and SNR (Signal-to-Noise Ratio) are tracked for every packet to analyze antenna performance during a pass.
+
+### Packet collector and dashboard
+
+For implementation status and live acceptance checks, see the [packet ingestion handoff](../docs/ground-station-packet-ingestion.md).
+
+From the repository's `ground_station/` directory, replay a beacon into a local
+SQLite database and then start the receive-only collector. This workflow runs on
+CPython without radio hardware. The collector serves the dashboard and telemetry
+at `http://127.0.0.1:8000`. `SAMWISE_RECEPTION_DB` defaults to
+`logs/receptions.sqlite3` and can point to another writable path.
+
+```bash
+.venv/bin/python -m ground_station replay tests/test_data/beacon_packet.hex
+.venv/bin/python -m ground_station collector
+```
+
+The dashboard shows the latest packets and can page through older receptions.
+`GET /telemetry?limit=20&before=<receipt_id>` returns up to 20 records older than
+the cursor in chronological order. Use the first result's receipt ID as the
+next cursor. Omit `before` to start at the latest page. `/ws` replays recent
+history before streaming new commits. A direct `replay` writes the database and
+is visible after a dashboard reload. Use `send-capture` to see a live update.
+The dashboard can also read stored history over HTTP if its WebSocket is
+unavailable. The log retains the original bytes of unknown and invalid frames.
+
+External beacon decoding accepts the fixture-backed callsigns `KC3WNY` and
+`TEMPCS` by default. Set `SAMWISE_BEACON_CALLSIGNS` to a comma-separated list
+of verified six-character callsigns to override them. Changes to decoder
+settings apply to newly stored receptions.
+
+#### Merry and Pippin
+
+Configure `SAMWISE_MERRY_TOKEN` or `SAMWISE_PIPPIN_TOKEN` on the collector with a
+different secret for each station. Set `SAMWISE_PI_TOKEN` on the sending Pi to its
+matching secret. For a hex capture with the RadioHead header already removed,
+send it with the `length-prefixed` format if the first byte is the payload length.
+
+```bash
+.venv/bin/python -m ground_station send-capture capture.hex \
+  --station merry --url http://127.0.0.1:8000 --framing length-prefixed
+```
+
+Use the loopback URL for testing on the collector host. On a separate Pi, use its
+privately reachable HTTPS URL. For repeats of the same delivery, pass the same
+stable `--event-id` and capture `--received-at` (UTC epoch seconds). Without an
+explicit ID, the command hashes the capture contents, framing and receive time.
+When a receive time is omitted, it uses the file's modification time.
+Capture input can contain up to 16 KiB of hexadecimal text and one frame of up
+to 4,096 decoded bytes.
+
+The SSI-owned HTTP contract is `POST /ingest/pi/merry` or
+`POST /ingest/pi/pippin` with `Authorization: Bearer <station-token>` and a JSON
+body containing `id`, `received_at` (UTC epoch seconds), and `raw` (base64).
+Optional fields are `rssi`, `snr`, `crc_ok`, and `framing`. Use `radiohead` for a
+full frame, `length-prefixed` after removing the four-byte RadioHead header, or
+`beacon-content` for the beacon bytes alone. Omit `framing` if it is unknown.
+
+#### TinyGS
+
+Set `SAMWISE_TINYGS_TOKEN` and `SAMWISE_TINYGS_MISSION` to enable
+`POST /ingest/tinygs`. The provisional development contract uses bearer
+authentication and JSON with `id`, `satellite`, `serverTime` (UTC epoch
+milliseconds), and `raw` (base64). Optional fields are `station`, `rssi`, `snr`,
+and `crc_error`. `satellite` must match the configured mission.
+`SAMWISE_TINYGS_FRAMING` uses the same three frame formats as Pi intake. Leave
+it unset to preserve unknown frames until the provider format is verified.
+An identical TinyGS delivery still returns its original receipt after a collector
+framing change.
+
+Both intakes accept up to 16 KiB of JSON and 4,096 decoded packet bytes.
+Intake and capture replay allow historical receive times and reject timestamps
+more than five minutes ahead of the collector clock. A successful response
+gives a `receipt_id`. A new reception returns `201`, an identical retry `200`,
+and a conflicting reuse of an ID `409`. On transient
+storage failure, retry the same delivery and ID after a `503`.
+
+Before enabling live delivery, confirm the TinyGS mission identifier and obtain
+an actual webhook sample. Verify the incoming authentication, frame encoding,
+IDs, and timestamps against it. Validate the flight build's radio settings and
+the checked-in [`samwise.ksy`](samwise.ksy) against a bench reception for
+[TinyGS onboarding](https://tinygs.com/tutorials/how-to-add-new-satellite/).
+Run one Uvicorn worker on loopback so live updates reach its connected
+dashboards. Forward only the exact `POST /ingest/tinygs` route from the public
+HTTPS proxy. Keep the dashboard, Pi routes, and radio command routes on the
+internal network.
 
 ---
 
